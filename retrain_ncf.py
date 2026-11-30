@@ -7,7 +7,8 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-DATA_DIR = Path(r"D:\DOANHOCSAU")
+DATA_DIR = Path(__file__).resolve().parent
+
 TRAIN_FILE = DATA_DIR / "train.csv"
 FEEDBACK_DB = DATA_DIR / "feedback.db"
 MODEL_FILE = DATA_DIR / "ncf_model.pth"
