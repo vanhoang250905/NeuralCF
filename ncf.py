@@ -2,7 +2,7 @@ from pathlib import Path
 import csv
 import random
 import math
-
+import sqlite3
 import torch
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
@@ -18,7 +18,7 @@ MOVIE_MAP_FILE = DATA_DIR / "movie_map.csv"
 
 NUM_USERS = 943
 NUM_MOVIES = 1682
-EMBEDDING_SIZE = 32
+EMBEDDING_SIZE = 16
 EPOCHS = 10
 BATCH_SIZE = 1024
 LEARNING_RATE = 0.001
@@ -84,7 +84,81 @@ class NCF(nn.Module):
 train_users, train_movies, train_labels = load_interactions(TRAIN_FILE)
 test_users, test_movies, test_labels = load_interactions(TEST_FILE)
 
-train_dataset = TensorDataset(train_users, train_movies, train_labels)
+# Nạp phản hồi từ app vào dữ liệu huấn luyện
+feedback_rows = []
+
+feedback_db = DATA_DIR / "feedback.db"
+if feedback_db.exists():
+    with sqlite3.connect(feedback_db) as connection:
+        feedback_rows = connection.execute(
+            "SELECT user_id, movie_id, label FROM feedback"
+        ).fetchall()
+
+if feedback_rows:
+    feedback_users = torch.tensor(
+        [int(row[0]) for row in feedback_rows],
+        dtype=torch.long,
+    )
+    feedback_movies = torch.tensor(
+        [int(row[1]) for row in feedback_rows],
+        dtype=torch.long,
+    )
+    feedback_labels = torch.tensor(
+        [float(row[2]) for row in feedback_rows],
+        dtype=torch.float32,
+    )
+
+    train_users = torch.cat([train_users, feedback_users])
+    train_movies = torch.cat([train_movies, feedback_movies])
+    train_labels = torch.cat([train_labels, feedback_labels])
+
+print(f"Đã nạp {len(feedback_rows)} phản hồi từ app vào huấn luyện.")
+# Lưu các phim user đã tương tác trong train
+train_seen_by_user = [set() for _ in range(NUM_USERS)]
+
+for user_id, movie_id in zip(
+    train_users.tolist(),
+    train_movies.tolist(),
+):
+    train_seen_by_user[user_id].add(movie_id)
+
+# Tạo ứng viên âm từ phim chưa xuất hiện trong train của user
+negative_candidates = [
+    [
+        movie_id for movie_id in range(NUM_MOVIES)
+        if movie_id not in train_seen_by_user[user_id]
+    ]
+    for user_id in range(NUM_USERS)
+]
+
+# Giữ các tensor gốc để đánh giá; dùng fit_* để huấn luyện
+fit_users = train_users.tolist()
+fit_movies = train_movies.tolist()
+fit_labels = train_labels.tolist()
+
+NEGATIVES_PER_POSITIVE = 4
+
+for user_id, label in zip(
+    train_users.tolist(),
+    train_labels.tolist(),
+):
+    if label != 1:
+        continue
+
+    candidates = negative_candidates[user_id]
+    if not candidates:
+        continue
+
+    for _ in range(NEGATIVES_PER_POSITIVE):
+        fit_users.append(user_id)
+        fit_movies.append(random.choice(candidates))
+        fit_labels.append(0.0)
+
+fit_users = torch.tensor(fit_users, dtype=torch.long)
+fit_movies = torch.tensor(fit_movies, dtype=torch.long)
+fit_labels = torch.tensor(fit_labels, dtype=torch.float32)
+
+train_dataset = TensorDataset(fit_users, fit_movies, fit_labels)
 train_loader = DataLoader(
     train_dataset,
     batch_size=BATCH_SIZE,

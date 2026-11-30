@@ -1,9 +1,15 @@
 from pathlib import Path
 import csv
 import sqlite3
-from torch import nn
-import torch
 from flask import Flask, redirect, render_template_string, request, url_for
+from flask import Flask, flash, redirect, render_template_string, request, url_for
+import subprocess
+import sys
+import os
+import torch
+from torch import nn
+import threading
+from flask import Flask, flash, jsonify, redirect, render_template_string, request, url_for
 
 DATA_DIR = Path(r"D:\DOANHOCSAU")
 TRAIN_FILE = DATA_DIR / "train.csv"
@@ -14,7 +20,7 @@ TOP_K = 10
 SHRINKAGE = 10.0
 
 app = Flask(__name__)
-
+app.secret_key = "cinematch-demo-local"
 
 def load_csv(path):
     with path.open("r", newline="", encoding="utf-8") as file:
@@ -33,12 +39,21 @@ movie_titles = {
 }
 
 # Hồ sơ tương tác train cho từng user
+# Những phim user đã tương tác trong tập train
+seen_by_user = [set() for _ in range(NUM_USERS)]
+for row in train_rows:
+    seen_by_user[int(row["user_id"])].add(int(row["movie_id"]))
+
+# Nạp danh sách NCF đã xuất từ Colab
+MODEL_FILE = DATA_DIR / "ncf_model.pth"
+
 class NCF(nn.Module):
     def __init__(self, num_users, num_movies, embedding_size):
         super().__init__()
 
         self.user_gmf = nn.Embedding(num_users, embedding_size)
         self.movie_gmf = nn.Embedding(num_movies, embedding_size)
+
         self.user_mlp = nn.Embedding(num_users, embedding_size)
         self.movie_mlp = nn.Embedding(num_movies, embedding_size)
 
@@ -62,31 +77,60 @@ class NCF(nn.Module):
 
         combined = torch.cat([gmf_vector, mlp_vector], dim=1)
         return self.output(combined).squeeze(1)
+        
+def load_ncf_model():
+    checkpoint = torch.load(
+        MODEL_FILE,
+        map_location="cpu",
+        weights_only=True,
+    )
+    loaded_model = NCF(
+        checkpoint["num_users"],
+        checkpoint["num_movies"],
+        checkpoint["embedding_size"],
+    )
+    loaded_model.load_state_dict(checkpoint["state_dict"])
+    loaded_model.eval()
+    return loaded_model
 
+model = load_ncf_model()
 
-# Tải mô hình NCF đã huấn luyện
-checkpoint = torch.load(
-    DATA_DIR / "ncf_model.pth",
-    map_location="cpu",
-    weights_only=True,
-)
+def get_recommendations(user_id):
+    with sqlite3.connect(DB_FILE) as connection:
+        rows = connection.execute(
+            "SELECT movie_id FROM feedback WHERE user_id = ?",
+            (user_id,),
+        ).fetchall()
 
-NUM_USERS = checkpoint["num_users"]
-NUM_MOVIES = checkpoint["num_movies"]
+    rated_movies = {int(row[0]) for row in rows}
+    excluded = seen_by_user[user_id] | rated_movies
+    candidates = [
+        movie_id for movie_id in range(NUM_MOVIES)
+        if movie_id not in excluded
+    ]
 
-model = NCF(
-    NUM_USERS,
-    NUM_MOVIES,
-    checkpoint["embedding_size"],
-)
-model.load_state_dict(checkpoint["state_dict"])
-model.eval()
+    ranked = []
 
-# Những phim mỗi user đã tương tác trong dữ liệu train
-seen_by_user = [set() for _ in range(NUM_USERS)]
-for row in train_rows:
-    seen_by_user[int(row["user_id"])].add(int(row["movie_id"]))
+    model.eval()
+    with torch.inference_mode():
+        for start in range(0, len(candidates), 4096):
+            batch = candidates[start:start + 4096]
+            users = torch.full((len(batch),), user_id, dtype=torch.long)
+            movies = torch.tensor(batch, dtype=torch.long)
 
+            scores = torch.sigmoid(model(users, movies)).tolist()
+
+            ranked.extend(
+                {
+                    "movie_id": movie_id,
+                    "title": movie_titles.get(movie_id, "Unknown"),
+                    "score": score,
+                }
+                for movie_id, score in zip(batch, scores)
+            )
+
+    ranked.sort(key=lambda movie: movie["score"], reverse=True)
+    return ranked[:TOP_K]
 
 def init_database():
     with sqlite3.connect(DB_FILE) as connection:
@@ -95,53 +139,67 @@ def init_database():
                 user_id INTEGER NOT NULL,
                 movie_id INTEGER NOT NULL,
                 label INTEGER NOT NULL,
+                rating INTEGER,
+                created_at TEXT,
                 PRIMARY KEY (user_id, movie_id)
             )
         """)
 
-
-def get_recommendations(user_id):
-    with sqlite3.connect(DB_FILE) as connection:
-        feedback_rows = connection.execute(
-            "SELECT movie_id FROM feedback WHERE user_id = ?",
-            (user_id,),
-        ).fetchall()
-
-    feedback_movies = {int(row[0]) for row in feedback_rows}
-    seen_movies = seen_by_user[user_id] | feedback_movies
-
-    candidates = [
-        movie_id for movie_id in range(NUM_MOVIES)
-        if movie_id not in seen_movies
-    ]
-
-    if not candidates:
-        return []
-
-    user_tensor = torch.full(
-        (len(candidates),),
-        user_id,
-        dtype=torch.long,
-    )
-    movie_tensor = torch.tensor(candidates, dtype=torch.long)
-
-    with torch.no_grad():
-        scores = model(user_tensor, movie_tensor).tolist()
-
-    ranked = sorted(
-        zip(scores, candidates),
-        reverse=True,
-    )[:TOP_K]
-
-    return [
-        {
-            "movie_id": movie_id,
-            "title": movie_titles.get(movie_id, "Unknown"),
-            "score": score,
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(feedback)")
         }
-        for score, movie_id in ranked
-    ]
 
+        # Bổ sung cột cho database đã được tạo từ phiên bản trước
+        if "rating" not in columns:
+            connection.execute("ALTER TABLE feedback ADD COLUMN rating INTEGER")
+
+        if "created_at" not in columns:
+            connection.execute("ALTER TABLE feedback ADD COLUMN created_at TEXT")
+
+
+
+
+
+    def forward(self, user_ids, movie_ids):
+        gmf_vector = self.user_gmf(user_ids) * self.movie_gmf(movie_ids)
+
+        mlp_input = torch.cat(
+            [self.user_mlp(user_ids), self.movie_mlp(movie_ids)],
+            dim=1,
+        )
+        mlp_vector = self.mlp(mlp_input)
+
+        combined = torch.cat([gmf_vector, mlp_vector], dim=1)
+        return self.output(combined).squeeze(1)
+
+def retrain_ncf_and_reload():
+    global model
+
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    result = subprocess.run(
+        [sys.executable, str(DATA_DIR / "retrain_ncf.py")],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=600,
+        env=env,
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError((result.stderr or result.stdout)[-1000:])
+    model = load_ncf_model()
+    return feedback_rows_for_app()
+
+retrain_lock = threading.Lock()
+retrain_pending = False
+retrain_status_data = {
+    "state": "idle",
+    "message": "Chưa có tác vụ huấn luyện.",
+}  
 
 PAGE = """
 <!doctype html>
@@ -358,6 +416,19 @@ PAGE = """
     @media (max-width: 370px) {
       .grid { grid-template-columns: 1fr; }
     }
+    .notice {
+    margin-top: 18px;
+    padding: 13px 16px;
+    border: 1px solid #b7f36b55;
+    border-radius: 10px;
+    color: #dff7c2;
+    background: #b7f36b12;
+    }
+    .notice.error {
+    border-color: #ff898955;
+    color: #ffc4c4;
+    background: #ff898912;
+    }
   </style>
 </head>
 <body>
@@ -368,7 +439,14 @@ PAGE = """
         <div class="brand-name">Cine<span>Match</span></div>
       </div>
       <div class="header-note">Khám phá bộ phim tiếp theo của bạn</div>
-    </header>
+      
+    </header> 
+    {% with messages = get_flashed_messages(with_categories=true) %}
+  {% for category, message in messages %}
+    <div class="notice {{ category }}">{{ message }}</div>
+  {% endfor %}
+  {% endwith %}
+  <div id="training-status" class="notice" hidden></div>
 
     <section class="hero">
       <div>
@@ -426,14 +504,17 @@ PAGE = """
                   <form method="post" action="/feedback">
                     <input type="hidden" name="user_id" value="{{ user_id }}">
                     <input type="hidden" name="movie_id" value="{{ movie.movie_id }}">
-                    <input type="hidden" name="label" value="1">
-                    <button class="like" type="submit">👍 Thích</button>
-                  </form>
-                  <form method="post" action="/feedback">
-                    <input type="hidden" name="user_id" value="{{ user_id }}">
-                    <input type="hidden" name="movie_id" value="{{ movie.movie_id }}">
-                    <input type="hidden" name="label" value="0">
-                    <button class="dislike" type="submit">👎 Bỏ qua</button>
+
+                    <select name="rating" required>
+                      <option value="">Chấm sao</option>
+                      <option value="1">★☆☆☆☆ — 1 sao</option>
+                      <option value="2">★★☆☆☆ — 2 sao</option>
+                      <option value="3">★★★☆☆ — 3 sao</option>
+                      <option value="4">★★★★☆ — 4 sao</option>
+                      <option value="5">★★★★★ — 5 sao</option>
+                    </select>
+
+                    <button class="primary" type="submit">Lưu đánh giá</button>
                   </form>
                 </div>
               </div>
@@ -449,6 +530,32 @@ PAGE = """
       CineMatch · Đồ án hệ thống gợi ý phim · Phản hồi được lưu trên máy này.
     </footer>
   </div>
+  <script>
+async function updateTrainingStatus() {
+  const box = document.getElementById("training-status");
+
+  try {
+    const response = await fetch("/training-status");
+    const data = await response.json();
+
+    if (data.state === "running" ||
+        data.state === "success" ||
+        data.state === "error") {
+      box.textContent = data.message;
+      box.hidden = false;
+      box.classList.toggle("error", data.state === "error");
+    } else {
+      box.hidden = true;
+    }
+  } catch (error) {
+    console.error("Không lấy được trạng thái huấn luyện:", error);
+  }
+}
+
+updateTrainingStatus();
+setInterval(updateTrainingStatus, 2000);
+</script>  
+
 </body>
 </html>
 """
@@ -468,36 +575,123 @@ def home():
         recommendations=get_recommendations(user_id),
     )
 
-
 @app.route("/feedback", methods=["POST"])
 def save_feedback():
     try:
         user_id = int(request.form["user_id"])
         movie_id = int(request.form["movie_id"])
-        label = int(request.form["label"])
+        rating = int(request.form["rating"])
     except (KeyError, ValueError):
-        return "Phản hồi không hợp lệ", 400
+        return "Đánh giá không hợp lệ", 400
 
     if not (0 <= user_id < NUM_USERS):
         return "User ID không hợp lệ", 400
-    if not (0 <= movie_id < NUM_MOVIES) or label not in (0, 1):
-        return "Phim hoặc phản hồi không hợp lệ", 400
+    if not (0 <= movie_id < NUM_MOVIES):
+        return "Movie ID không hợp lệ", 400
+    if not (1 <= rating <= 5):
+        return "Điểm đánh giá phải từ 1 đến 5", 400
 
+    label = 1 if rating >= 4 else 0
+
+    # Lưu phản hồi trước; khi thoát khỏi with, SQLite tự commit.
     with sqlite3.connect(DB_FILE) as connection:
         connection.execute(
             """
-            INSERT INTO feedback (user_id, movie_id, label)
-            VALUES (?, ?, ?)
+            INSERT INTO feedback
+                (user_id, movie_id, label, rating, created_at)
+            VALUES
+                (?, ?, ?, ?, datetime('now', 'localtime'))
             ON CONFLICT(user_id, movie_id)
-            DO UPDATE SET label = excluded.label
+            DO UPDATE SET
+                label = excluded.label,
+                rating = excluded.rating,
+                created_at = excluded.created_at
             """,
-            (user_id, movie_id, label),
+            (user_id, movie_id, label, rating),
+        )
+        # Lên lịch huấn luyện nền sau khi phản hồi đã được lưu.
+    started = schedule_retrain()
+
+    if started:
+        flash(
+            f"Đã lưu đánh giá {rating} sao. NCF đang huấn luyện nền.",
+            "success",
+        )
+    else:
+        flash(
+            f"Đã lưu đánh giá {rating} sao. NCF đang huấn luyện; "
+            "phản hồi này sẽ được đưa vào lượt cập nhật tiếp theo.",
+            "success",
         )
 
     return redirect(url_for("home", user_id=user_id))
+    
 
+
+def feedback_rows_for_app():
+    with sqlite3.connect(DB_FILE) as connection:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM feedback"
+        ).fetchone()
+    return row[0]
+
+def retrain_worker():
+    global retrain_pending
+
+    while True:
+        with retrain_lock:
+            retrain_pending = False
+            retrain_status_data.update(
+                state="running",
+                message="NCF đang huấn luyện nền...",
+            )
+
+        try:
+            count = retrain_ncf_and_reload()
+            result = {
+                "state": "success",
+                "message": f"NCF đã cập nhật từ {count} phản hồi.",
+            }
+        except Exception as exc:
+            app.logger.exception("Huấn luyện NCF nền thất bại")
+            result = {
+                "state": "error",
+                "message": f"Huấn luyện NCF thất bại: {exc}",
+            }
+
+        with retrain_lock:
+            if retrain_pending:
+                # Có đánh giá mới trong lúc huấn luyện; chạy thêm một lượt
+                continue
+
+            retrain_status_data.update(result)
+            return
+
+
+def schedule_retrain():
+    global retrain_pending
+
+    with retrain_lock:
+        if retrain_status_data["state"] == "running":
+            retrain_pending = True
+            return False
+
+        retrain_status_data.update(
+            state="running",
+            message="NCF đang huấn luyện nền...",
+        )
+
+        threading.Thread(target=retrain_worker, daemon=True).start()
+        return True
+
+
+@app.route("/training-status")
+def training_status():
+    with retrain_lock:
+        return jsonify(retrain_status_data.copy())
 
 if __name__ == "__main__":
     init_database()
     print("Mở trình duyệt tại http://127.0.0.1:5000")
     app.run(debug=False)
+
