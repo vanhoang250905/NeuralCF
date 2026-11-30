@@ -486,7 +486,7 @@ PAGE = """
     min-height: 520px;
     display: flex;
     align-items: center;
-    padding: 20px 3%;
+    padding: 7px 2%;
     background:
         linear-gradient(
             90deg,
